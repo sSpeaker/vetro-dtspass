@@ -2,7 +2,9 @@
 // Vetro Shard "DTS passthrough": auto-switches the eARC HDMI-RX loopback by what is on screen.
 // A detached root watcher (watch.sh) arms the loopback once per boot and flips it per the active source
 // (vconf memory/system/source_type + memory/pm/state). The shard starts/stops it and shows status.
-// The watcher runs while the RUN token exists; removing it stops the watcher (TV-app sound restored).
+// The watcher runs while the RUN token exists; removing it stops the watcher (TV-app sound restored). The watcher
+// touches the TV only while the screen is on, so a stop that arrives in standby is carried out after wake.
+// The token holds the shard version: a watcher left over from another version sees the mismatch and leaves.
 // Plain ES5: Vetro's host runs on Node 4.x on older TVs. Firmware T-PTMCDEUC-2220.4 only (modules self-guard).
 var fs = require('fs');
 
@@ -18,7 +20,10 @@ module.exports = function (ctx) {
     var CONF = ctx.dir + '/dtspass.conf';       // source_type -> module map for the watcher
     var ST = ctx.dir + '/dtspass.status';       // watcher writes status here
     var LOG = ctx.dir + '/dtspass.log';         // watcher + shard write human-readable events here
-    var MARK = 'dtspass-watch';                 // argv0 of the detached watcher, for the ps guard
+    var VER = '0';
+    try { VER = String(JSON.parse(fs.readFileSync(ctx.dir + '/manifest.json', 'utf8')).version || '0'); } catch (e) { /* keep '0' */ }
+    var MARK = 'dtspass-watch-' + VER;          // argv0 of the detached watcher, for the ps guard (per version)
+    var UNIT = 'vetro-dtspass-watch-' + VER.replace(/[^A-Za-z0-9]/g, '-');   // transient systemd unit of the watcher
 
     function slog(line) {
         try {
@@ -58,12 +63,19 @@ module.exports = function (ctx) {
     // Idempotent: writes the token+config and starts the watcher detached unless one is already running.
     function ensureRunning() {
         writeConf();
-        try { fs.writeFileSync(RUN, String(Date.now())); } catch (e) { /* dir gone */ }
+        try { fs.writeFileSync(RUN, VER); } catch (e) { /* dir gone */ }
         var inner;
         try { inner = fs.readFileSync(WATCH, 'utf8'); } catch (e) { return Promise.resolve('no watch.sh'); }
-        var start = 'setsid sh -c "$(echo ' + b64(inner) + ' | base64 -d)" ' + MARK + ' ' +
-            shq(RUN) + ' ' + shq(CONF) + ' ' + shq(ST) + ' ' + shq(LOG) + ' >/dev/null 2>&1 </dev/null & echo started';
-        var script = 'if ps -eo args 2>/dev/null | grep -q "[' + MARK.charAt(0) + ']' + MARK.slice(1) + '"; ' +
+        // The watcher runs as its own transient systemd unit, NOT as a child of the root agent: the agent lives in
+        // sdbd's cgroup, which the TV tears down around standby, killing every process started from it (measured
+        // 2026-12-09: a setsid watcher was gone after the first wake). Same approach as Vetro's dock and tuner.
+        // The script goes in as base64 and is eval'ed, so systemd never sees a '$' or '%' to expand.
+        // If systemd-run is missing or refuses, the old detached start is used.
+        var args = MARK + ' ' + shq(RUN) + ' ' + shq(CONF) + ' ' + shq(ST) + ' ' + shq(LOG) + ' ' + shq(VER);
+        var start = '{ systemd-run --unit=' + UNIT + ' --collect -p StandardOutput=null -p StandardError=null ' +
+            '/bin/sh -c \'eval "$(echo \'"$W"\' | base64 -d)"\' ' + args + ' >/dev/null 2>&1 || ' +
+            '{ setsid sh -c "$(echo "$W" | base64 -d)" ' + args + ' >/dev/null 2>&1 </dev/null & }; }; echo started';
+        var script = 'W=' + b64(inner) + '; if ps -eo args 2>/dev/null | grep -q "[' + MARK.charAt(0) + ']' + MARK.slice(1) + ' "; ' +
             'then echo running; else ' + start + '; fi';
         return exec(script, 10000).then(function (o) { var s = o.trim(); if (s === 'started') slog('watcher start requested'); return s; });
     }
