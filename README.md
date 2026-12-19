@@ -17,22 +17,39 @@ The kernel mechanism (EDID detour, loopback modules, how they were found) is in
 | Path | What |
 |---|---|
 | `dtspass/manifest.json` | Vetro shard manifest (id `dtspass`, permission `exec`, Control center card). |
-| `dtspass/index.js` | Shard (ES5): card with an Auto-switch toggle and status, `start`/`stop`/`status`, routes `api/config` and `api/status`. |
-| `dtspass/watch.sh` | Detached root watcher on the TV: arms the loopback once per boot, then flips it by the active source. Touches the TV only while the screen is on. |
+| `dtspass/index.js` | Shard (ES5): page, card, config, starts and stops the watcher. |
+| `dtspass/watch.sh` | Root watcher on the TV (its own systemd unit): arms once per boot, then flips the loopback by the input on screen. Touches the TV only while the screen is on and only on the supported firmware. |
+| `dtspass/*.ko.b64`, `edidtool.*`, `payload.md5` | The payload: three kernel modules and `edidtool` as base64 text (Vetro bundles are text only), with their checksums. |
+| `mkpayload.py` | Rebuilds the payload from a [tizen-dts-passthrough](https://github.com/sSpeaker/tizen-dts-passthrough) checkout. |
 | `pack.py` | Packs `dtspass/` into `dtspass-<version>.vplugin` (Vetro's JSON package). |
 | `deploy.sh` | Packs and installs through Vetro's plugin API: `VETRO_URL=http://<tv-ip>:8099 sh deploy.sh`. |
 
 ## Requirements on the TV
-Modules from tizen-dts-passthrough in `/opt/dtspatch/` (`det3`, `hpdz`, `lpon`, `hpdtog_p2`, `lpset0`, `lpset1`)
-and `edidtool` in `/opt/edidtool/`. Vetro with root `exec`.
+Vetro with root `exec`, and firmware `T-PTMCDEUC-2220.4`. Nothing else has to be installed: the shard carries its
+modules (`det3`, `lpset0`, `lpset1`) and `edidtool` and unpacks them to `/tmp/dtspass.mod` when it starts.
 
-## Configure
+The modules patch code at fixed places, so the watcher first compares the md5 of the TV's own
+`sdp_hdmi.ko` and `tztv_hdmi_switch_api.ko` with the firmware the payload was built for. On any other firmware
+it logs both checksums, shows "not supported" on the page and does not touch the TV. Porting = building the
+modules for that firmware in tizen-dts-passthrough and adding its checksums.
+
+## Choose the inputs
+Open the shard's page, switch the TV to the input you want, press **Add the input on screen now**, give it a
+name, **Save**. Inputs are stored by the `memory/system/source_type` value the TV reports while they are on
+screen, so nothing depends on how a TV numbers its ports.
+
+The same over HTTP:
 ```sh
 curl -X POST -H 'Content-Type: application/json' http://<tv-ip>:8099/plugins/dtspass/api/config \
-  -d '{"enabled":true,"off":"lpset0","map":{"16":"lpset1"}}'
+  -d '{"enabled":true,"map":{"16":"lpset1"},"names":{"16":"HDMI 4"}}'
 ```
-`map` is `{"<source_type>": "<module>"}`; `memory/system/source_type` is `12 + n` for HDMI n (HDMI4 = 16).
 Turn it off with `{"enabled":false}` or the card's Auto-switch toggle (the loopback goes back off).
+
+## What arming does (once per boot)
+`det3` (EDID detour) -> `DATA_RELOAD` through `edidtool` (the TV rewrites every port's EDID through the detour and
+pulls HPD itself) -> `lpset0`. After that only `lpset1` / `lpset0` run, when the input on screen changes.
+Earlier versions also ran `hpdz`, `lpon`, `hpdtog_p2` and took the `sdp-hdmi` power reference; none of that is
+needed (0.5.0).
 
 ## Standby crash (fixed in 0.4.0)
 Up to 0.3.1 the TV rebooted about 50 s after it went to standby whenever the watcher had armed on that boot.
@@ -51,7 +68,8 @@ About 13 s later the HDMI-RX no-signal report (`SOCITE_HSM_Error type3 : Nosig_E
 | E1 | no | `sdp-hdmi` not suspended, `sdp_dp_main: calls in suspend from thread_hdmi_rx` every second | bus error at +30 s, reboot at +52 s |
 | E2 | yes | `sdp-hdmi suspended.` | no bus error, no reboot |
 
-**Fix:** `arm()` releases the reference (`get` ... `put`). As a precaution the watcher also leaves the hardware
+**Fix:** 0.4.0 released the reference (`get` ... `put`); since 0.5.0 it is not taken at all (with an HDMI input
+on screen the EDID rewrite works without it). As a precaution the watcher also leaves the hardware
 alone unless the screen is on (no arming, no loopback switch, no stop action in standby); the loopback keeps its
 state through standby and is corrected after wake.
 
@@ -60,6 +78,12 @@ Up to 0.4.0 the watcher was started with `setsid` from Vetro's root agent. The a
 the TV tears down around standby, so the watcher was killed at the first wake and the loopback stayed in its last
 state until the shard was started again. Since 0.4.1 the watcher is a transient systemd unit
 (`systemd-run --unit=vetro-dtspass-watch-<version>`), like Vetro's own dock and tuner.
+
+## Cost of the watcher
+Measured on the TV (4 cores): up to 0.4.1 one poll took 333 ms of CPU (two `vconftool` calls at ~130 ms each,
+`awk`, `date`), about 16 % of a core at one poll every 2 s. Since 0.5.0 it reads the keys with `buxton2ctl`
+(~20 ms), parses with shell builtins and writes the status only on change: about 4 % of a core with the screen
+on, and no process is started at all while the SoC is suspended (`/sys/devices/platform/sdp-power/state`).
 
 ## Open
 - Other HDMI inputs: check whether the loopback follows the active port or stays on HDMI4; if not, a module that
