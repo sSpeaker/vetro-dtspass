@@ -79,6 +79,13 @@ the TV tears down around standby, so the watcher was killed at the first wake an
 state until the shard was started again. Since 0.4.1 the watcher is a transient systemd unit
 (`systemd-run --unit=vetro-dtspass-watch-<version>`), like Vetro's own dock and tuner.
 
+## Start at boot (fixed in 0.5.1)
+Vetro starts a Shard a few seconds before its root agent is connected, and the agent drops around standby. Up to
+0.5.0 the Shard's root command was then rejected and nobody caught it: Vetro marked the Shard failed (rejected at
+once) or the whole Vetro service ended (rejected from the agent's socket); two such ends in a row put Vetro in safe
+mode. Reproduced with Vetro's own `plugin-host.js` off the TV. Since 0.5.1 every root command is caught and the
+watcher start is retried until the agent answers.
+
 ## Cost of the watcher
 Measured on the TV (4 cores): up to 0.4.1 one poll took 333 ms of CPU (two `vconftool` calls at ~130 ms each,
 `awk`, `date`), about 16 % of a core at one poll every 2 s. Since 0.5.0 it reads the keys with `buxton2ctl`

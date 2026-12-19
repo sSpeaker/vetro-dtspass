@@ -99,7 +99,30 @@ module.exports = function (ctx) {
             'then echo running; else ' + start + '; fi';
         return exec(script, 10000).then(function (o) { var s = o.trim(); if (s === 'started') slog('watcher start requested'); return s; });
     }
+    // ctx.execute rejects while Vetro's root agent is not connected: always at a TV boot (the Shard starts a few
+    // seconds before the agent) and whenever the agent drops around standby. A rejection nobody catches ends the
+    // Shard, or the whole Vetro service when it comes from the agent's socket, so every call goes through here:
+    // it never rejects, and keeps trying until the watcher is up (the watcher itself outlives all of this).
+    var retryTimer = null, retries = 0, inFlight = null;
+    function startWatcher() {
+        if (inFlight) return inFlight;              // one start at a time
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        var p;
+        try { p = ensureRunning(); } catch (e) { p = Promise.reject(e); }
+        inFlight = p.then(function (s) { inFlight = null; retries = 0; return s; }, function (e) {
+            inFlight = null;
+            if (!cfg.enabled) return 'off';
+            retries++;
+            if (retries === 1) slog('watcher start postponed: ' + (e && e.message || e));
+            retryTimer = setTimeout(function () { retryTimer = null; load(); if (cfg.enabled) startWatcher(); }, retries < 12 ? 5000 : 60000);
+            if (retryTimer.unref) retryTimer.unref();
+            return 'retrying';
+        });
+        return inFlight;
+    }
     function stop() {
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        retries = 0;
         try { fs.unlinkSync(RUN); } catch (e) { /* already gone */ }   // watcher exits within its poll interval
     }
 
@@ -127,7 +150,7 @@ module.exports = function (ctx) {
 
     function card() {
         load();
-        if (cfg.enabled) ensureRunning();
+        if (cfg.enabled && !retryTimer) startWatcher();
         var st = status();
         var lb = st.fw && st.fw !== 'ok' ? 'unsupported TV' : (st.loopback === 'lpset1' ? 'on' : (st.loopback === 'lpset0' || !cfg.enabled ? 'off' : (st.loopback || '?')));
         return {
@@ -144,7 +167,7 @@ module.exports = function (ctx) {
         load();
         if (rowId === 'toggle') {
             cfg.enabled = !cfg.enabled; save();
-            if (cfg.enabled) return ensureRunning().then(function () { return { ok: true }; });
+            if (cfg.enabled) return startWatcher().then(function () { return { ok: true }; });
             stop(); return Promise.resolve({ ok: true });
         }
         return Promise.resolve({ ok: true });
@@ -216,7 +239,7 @@ module.exports = function (ctx) {
 
     return {
         // Vetro calls start() on enable and on service start / TV boot: restart the watcher if left enabled.
-        start: function () { load(); if (cfg.enabled) { try { ensureRunning(); } catch (e) { /* retry on card() */ } } },
+        start: function () { load(); if (cfg.enabled) startWatcher(); },
         stop: function () { stop(); },
         status: function () { load(); var st = status(); return { watcher: cfg.enabled ? 'on' : 'off', loopback: st.loopback || 'off', source: st.src || '-', inputs: mapSummary(), firmware: st.fw || '-' }; },
         card: card,
@@ -245,7 +268,7 @@ module.exports = function (ctx) {
                         save();
                         slog('config: auto-switch ' + (cfg.enabled ? 'ON' : 'OFF') + ', inputs ' + mapSummary());
                         if (was && !cfg.enabled) slog('disabled by user');
-                        (cfg.enabled ? ensureRunning() : Promise.resolve(stop()))
+                        (cfg.enabled ? startWatcher() : Promise.resolve(stop()))
                             .then(function () { jsonRes(res, { ok: true, cfg: cfg }); }, function (e) { jsonRes(res, { ok: false, note: e.message }); });
                     } catch (e) { jsonRes(res, { ok: false, note: 'bad json' }); }
                 });
